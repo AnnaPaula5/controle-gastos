@@ -167,9 +167,21 @@ function resumoFaturas(cartaoMes, faturas, mes) {
       const banco = reg && reg.valor_banco != null ? reg.valor_banco : null;
       const fechaEm = u.diaNoMes(u.mesFechamento(mes, c), c.dia_fechamento);
       const venceEm = u.diaNoMes(mes, c.dia_vencimento);
-      const status = reg && reg.paga ? 'paga' : (u.hojeISO() >= fechaEm ? 'fechada' : 'aberta');
-      return { cartao: c, itens, reg, calculado, banco, usado: banco ?? calculado, fechaEm, venceEm, status };
+      const usado = banco ?? calculado;
+      const plano = parcelasDa(reg);
+      const status = plano.length ? 'parcial' : (reg && reg.paga ? 'paga' : (u.hojeISO() >= fechaEm ? 'fechada' : 'aberta'));
+      const saiAgora = plano.length ? Number(reg.valor_pago) : usado;
+      return { cartao: c, itens, reg, calculado, banco, usado, saiAgora, plano, fechaEm, venceEm, status };
     });
+}
+function parcelasDa(reg) {
+  if (!reg || reg.parcelado_resto == null || !(Number(reg.parcelado_vezes) >= 2) || !reg.parcelado_inicio) return [];
+  const n = Number(reg.parcelado_vezes);
+  const inicio = u.mesDe(String(reg.parcelado_inicio));
+  return u.dividir(Number(reg.parcelado_resto), n).map((v, i) => ({
+    mes: u.addMeses(inicio, i), valor: v, i: i + 1, n,
+    cartao_id: reg.cartao_id, origem: u.mesDe(String(reg.mes))
+  }));
 }
 async function salvarFatura(cartaoId, mes, patch) {
   const [reg] = await db.list('faturas', { eq: { cartao_id: cartaoId, mes } });
@@ -197,16 +209,20 @@ function montarLinhas(f) {
 // ------------------------------------------------------------------ RESUMO
 async function telaResumo() {
   const mes = st.mes;
-  const [{ doMes, cartaoMes, faturas }, futuras] = await Promise.all([
+  const [{ doMes, cartaoMes, faturas }, futuras, todasFaturas] = await Promise.all([
     dadosMes(mes),
-    db.list('lancamentos', { eq: { forma: 'cartao' }, gte: { fatura_mes: u.addMeses(mes, 1) }, lt: { fatura_mes: u.addMeses(mes, 7) } })
+    db.list('lancamentos', { eq: { forma: 'cartao' }, gte: { fatura_mes: u.addMeses(mes, 1) }, lt: { fatura_mes: u.addMeses(mes, 7) } }),
+    db.list('faturas')
   ]);
   const entradas = doMes.filter(l => l.tipo === 'entrada');
   const vista = doMes.filter(l => l.tipo === 'saida' && l.forma !== 'cartao');
   const fats = resumoFaturas(cartaoMes, faturas, mes);
+  const doParcelamento = todasFaturas.flatMap(parcelasDa);
+  const neste = doParcelamento.filter(p => p.mes === mes);
   const totEnt = u.soma(entradas);
-  const totFat = u.soma(fats, f => f.usado);
-  const totSai = Math.round((u.soma(vista) + totFat) * 100) / 100;
+  const totFat = u.soma(fats, f => f.saiAgora);
+  const totParc = u.soma(neste, p => p.valor);
+  const totSai = Math.round((u.soma(vista) + totFat + totParc) * 100) / 100;
   const saldo = Math.round((totEnt - totSai) * 100) / 100;
 
   // por categoria (no mês em que o dinheiro sai)
@@ -220,7 +236,10 @@ async function telaResumo() {
 
   // parcelas futuras por mês
   const meses = Array.from({ length: 6 }, (_, i) => u.addMeses(mes, i + 1));
-  const futPorMes = meses.map(m => ({ m, v: u.soma(futuras.filter(l => l.fatura_mes === m)) })).filter(x => x.v > 0);
+  const futPorMes = meses.map(m => ({
+    m,
+    v: Math.round((u.soma(futuras.filter(l => l.fatura_mes === m)) + u.soma(doParcelamento.filter(p => p.mes === m), p => p.valor)) * 100) / 100
+  })).filter(x => x.v > 0);
 
   casca('Resumo', `
     ${pendentes.length ? `<div class="aviso info"><span><b>${pendentes.length}</b> lançamento(s) fixo(s) ainda não lançado(s) neste mês.</span>
@@ -239,9 +258,18 @@ async function telaResumo() {
             <div class="linha clicavel" data-ir="faturas">
               <span class="bolinha" style="background:${f.cartao.cor}"></span>
               <div class="info"><div class="tit">Fatura ${esc(f.cartao.nome)}</div>
-                <div class="sub">vence ${u.ddmm(f.venceEm)} · <span class="status ${f.status}">${f.status}</span>${f.banco != null ? ' · valor do banco' : ''}</div></div>
-              <div class="valor">${dinheiro(f.usado)}</div>
+                <div class="sub">vence ${u.ddmm(f.venceEm)} · <span class="status ${f.status}">${f.status === 'parcial' ? 'parcelada' : f.status}</span>${f.plano.length ? ` · pagou ${dinheiro(f.saiAgora)} agora` : (f.banco != null ? ' · valor do banco' : '')}</div></div>
+              <div class="valor">${dinheiro(f.saiAgora)}</div>
             </div>`).join('')}
+          ${neste.map(p => {
+            const c = cartao(p.cartao_id);
+            return `<div class="linha">
+              <span class="bolinha" style="background:${c ? c.cor : '#999'}"></span>
+              <div class="info"><div class="tit">Parcela ${p.i}/${p.n}${c ? ' · ' + esc(c.nome) : ''}</div>
+                <div class="sub">resto da fatura de ${u.nomeMes(p.origem)}</div></div>
+              <div class="valor">${dinheiro(p.valor)}</div>
+            </div>`;
+          }).join('')}
         </div>
         ${futPorMes.length ? `<div class="card"><h2>Parcelas já comprometidas</h2>
           ${futPorMes.map(x => `<div class="linha"><div class="info"><div class="tit" style="text-transform:capitalize">${u.nomeMes(x.m)}</div></div><div class="valor">${dinheiro(x.v)}</div></div>`).join('')}
@@ -462,7 +490,7 @@ async function telaFaturas() {
       const dif = f.banco != null ? Math.round((f.banco - f.calculado) * 100) / 100 : null;
       return `<div class="card" data-cartao="${f.cartao.id}">
         <div class="fatura-cab"><span class="bolinha" style="background:${f.cartao.cor};width:14px;height:14px"></span>
-          <span class="nome">${esc(f.cartao.nome)}</span><span class="status ${f.status}">${f.status}</span></div>
+          <span class="nome">${esc(f.cartao.nome)}</span><span class="status ${f.status}">${f.status === 'parcial' ? 'parcelada' : f.status}</span></div>
         <div class="dica" style="margin:0">Fecha ${u.ddmm(f.fechaEm)} · vence ${u.ddmm(f.venceEm)} · ${f.itens.length} item(ns)</div>
         <div class="fatura-tot">
           <div><div class="rot">Lançado</div><div class="val">${dinheiro(f.calculado)}</div></div>
@@ -470,7 +498,19 @@ async function telaFaturas() {
           <div><div class="rot">Diferença</div><div class="val ${dif ? 'neg' : ''}">${dif == null ? '—' : (dif === 0 ? '<span class="pos">OK ✓</span>' : dinheiro(dif))}</div></div>
         </div>
         ${dif ? `<div class="aviso" style="margin:0 0 10px">${dif > 0 ? 'O banco cobrou mais que a soma: pode ser anuidade, juros, IOF ou alguma compra que faltou lançar.' : 'O banco cobrou menos que a soma: confira se algum lançamento está duplicado ou no cartão errado.'}</div>` : ''}
-        <button class="botao pq ${f.status === 'paga' ? 'sec' : ''}" data-pagar style="width:100%;margin-bottom:6px">${f.status === 'paga' ? 'Desmarcar pagamento' : 'Marcar como paga'}</button>
+        ${f.plano.length ? '' : `<button class="botao pq ${f.status === 'paga' ? 'sec' : ''}" data-pagar style="width:100%;margin-bottom:6px">${f.status === 'paga' ? 'Desmarcar pagamento' : 'Marcar como paga'}</button>`}
+        ${f.plano.length ? `
+          <div class="aviso info" style="margin:0 0 10px">Pagou ${dinheiro(f.reg.valor_pago)} agora. O resto, ${dinheiro(f.reg.parcelado_resto)}, ficou em ${f.plano.length} vezes. A primeira entra em ${u.nomeMes(f.plano[0].mes)}.</div>
+          <button class="botao pq sec" data-desfazer style="width:100%;margin-bottom:10px">Desfazer parcelamento</button>
+        ` : `
+          <div class="dica">Pagou só uma parte e parcelou o resto? O mês fica só com o que saiu agora.</div>
+          <div class="fatura-tot">
+            <div><div class="rot">Paguei agora</div><input type="text" inputmode="decimal" data-pago placeholder="2500"></div>
+            <div><div class="rot">Vezes</div><input type="text" inputmode="numeric" data-vezes placeholder="6"></div>
+            <div><div class="rot">1ª parcela</div><input type="month" data-inicio value="${u.addMeses(mes, 1).slice(0, 7)}"></div>
+          </div>
+          <button class="botao pq sec" data-parcelar style="width:100%;margin-bottom:10px">Lançar parcelas</button>
+        `}
         ${f.itens.length ? f.itens.map(l => `
           <div class="linha clicavel" data-id="${l.id}">
             <span class="bolinha" style="background:${corCat(l.categoria_id)}"></span>
@@ -490,10 +530,38 @@ async function telaFaturas() {
       await tentar(() => salvarFatura(id, mes, { valor_banco: v }));
       render();
     };
-    $('[data-pagar]', card).onclick = async () => {
+    const bpag = $('[data-pagar]', card);
+    if (bpag) bpag.onclick = async () => {
       const paga = f.status !== 'paga';
       await tentar(() => salvarFatura(id, mes, { paga, data_pagamento: paga ? u.hojeISO() : null }));
       toast(paga ? 'Fatura marcada como paga' : 'Pagamento desmarcado');
+      render();
+    };
+    const bp = $('[data-parcelar]', card);
+    if (bp) bp.onclick = async () => {
+      const pago = u.lerValor($('[data-pago]', card).value);
+      const vezes = Number(String($('[data-vezes]', card).value).replace(/\D/g, ''));
+      const inicio = $('[data-inicio]', card).value;
+      if (!(pago > 0) || isNaN(pago)) return toast('Coloca quanto pagou agora');
+      if (!(f.usado > pago)) return toast('O valor pago tem que ser menor que a fatura. Confira o valor do banco.');
+      if (!(vezes >= 2 && vezes <= 24)) return toast('Coloca em quantas vezes ficou o resto, de 2 a 24');
+      if (!inicio) return toast('Escolhe o mês da primeira parcela');
+      const resto = Math.round((f.usado - pago) * 100) / 100;
+      await tentar(() => salvarFatura(id, mes, {
+        valor_pago: pago, parcelado_vezes: vezes, parcelado_inicio: inicio + '-01', parcelado_resto: resto,
+        paga: true, data_pagamento: u.hojeISO()
+      }));
+      toast('Parcelas lançadas');
+      render();
+    };
+    const bd = $('[data-desfazer]', card);
+    if (bd) bd.onclick = async () => {
+      if (!await confirmar('Desfazer o parcelamento desta fatura?')) return;
+      await tentar(() => salvarFatura(id, mes, {
+        valor_pago: null, parcelado_vezes: null, parcelado_inicio: null, parcelado_resto: null,
+        paga: false, data_pagamento: null
+      }));
+      toast('Parcelamento desfeito');
       render();
     };
     $$('[data-id]', card).forEach(el => el.onclick = () => editarLancamento(f.itens.find(l => l.id === el.dataset.id)));

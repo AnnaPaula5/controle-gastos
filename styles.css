@@ -137,8 +137,10 @@ input:focus, select:focus { outline: 2px solid var(--primaria); outline-offset: 
 .status.paga { background: #dcfce7; color: #166534; }
 .status.aberta { background: #e0f2fe; color: #075985; }
 .status.fechada { background: #fef3c7; color: #92400e; }
+.status.parcial { background: #ffedd5; color: #9a3412; }
 @media (prefers-color-scheme: dark) {
   .status.paga { background: #14532d; color: #bbf7d0; } .status.aberta { background: #0c4a6e; color: #bae6fd; } .status.fechada { background: #713f12; color: #fde68a; }
+  .status.parcial { background: #7c2d12; color: #fed7aa; }
 }
 
 /* login */

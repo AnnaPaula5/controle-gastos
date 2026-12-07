@@ -73,6 +73,10 @@ create table if not exists faturas (
   valor_banco     numeric(12,2),
   paga            boolean not null default false,
   data_pagamento  date,
+  valor_pago      numeric(12,2),
+  parcelado_vezes int,
+  parcelado_inicio date,
+  parcelado_resto numeric(12,2),
   criado_em       timestamptz not null default now(),
   unique (cartao_id, mes)
 );
