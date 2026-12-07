@@ -163,12 +163,12 @@ function resumoFaturas(cartaoMes, faturas, mes) {
     .map(c => {
       const itens = cartaoMes.filter(l => l.cartao_id === c.id).sort((a, b) => a.data.localeCompare(b.data));
       const reg = faturas.find(f => f.cartao_id === c.id) || null;
-      const calculado = u.soma(itens, l => l.estorno ? -Number(l.valor) : Number(l.valor));
+      const calculado = u.soma(itens, l => (l.estorno || l.antecipado) ? -Number(l.valor) : Number(l.valor));
       const banco = reg && reg.valor_banco != null ? reg.valor_banco : null;
       const fechaEm = u.diaNoMes(u.mesFechamento(mes, c), c.dia_fechamento);
       const venceEm = u.diaNoMes(mes, c.dia_vencimento);
-      const temEstorno = itens.some(l => l.estorno);
-      const bancoVelho = temEstorno && banco != null && banco > calculado + 0.009;
+      const temAbatimento = itens.some(l => l.estorno || l.antecipado);
+      const bancoVelho = temAbatimento && banco != null && banco > calculado + 0.009;
       const usado = banco == null || bancoVelho ? calculado : banco;
       const plano = parcelasDa(reg);
       const status = plano.length ? 'parcial' : (reg && reg.paga ? 'paga' : (u.hojeISO() >= fechaEm ? 'fechada' : 'aberta'));
@@ -215,6 +215,12 @@ async function acertarParcelas(fats) {
 /** Monta as linhas a gravar para um lançamento (gera as parcelas do cartão). */
 function montarLinhas(f) {
   const base = { tipo: f.tipo, data: f.data, descricao: f.descricao, categoria_id: f.categoria_id || null, recorrente_id: f.recorrente_id || null };
+  if (f.antecipado && f.tipo === 'saida' && f.forma === 'cartao') {
+    const c = cartao(f.cartao_id);
+    const fatura = f.fatura_mes ? u.mesDe(String(f.fatura_mes)) : u.mesFatura(f.data, c);
+    return [{ ...base, valor: f.valor, forma: 'cartao', cartao_id: c.id, fatura_mes: fatura,
+      compra_id: null, parcela: 1, total_parcelas: 1, estorno: false, antecipado: true }];
+  }
   if (f.estorno && f.tipo === 'saida' && f.forma === 'cartao') {
     const c = cartao(f.cartao_id);
     const fatura = f.fatura_mes ? u.mesDe(String(f.fatura_mes)) : u.mesFatura(f.data, c);
@@ -245,6 +251,7 @@ async function telaResumo() {
   ]);
   const entradas = doMes.filter(l => l.tipo === 'entrada');
   const vista = doMes.filter(l => l.tipo === 'saida' && l.forma !== 'cartao');
+  const pagouAntes = doMes.filter(l => l.antecipado);
   const fats = resumoFaturas(cartaoMes, faturas, mes);
   if (await acertarParcelas(fats)) return render();
   const doParcelamento = todasFaturas.flatMap(parcelasDa);
@@ -252,12 +259,13 @@ async function telaResumo() {
   const totEnt = u.soma(entradas);
   const totFat = u.soma(fats, f => f.saiAgora);
   const totParc = u.soma(neste, p => p.valor);
-  const totSai = Math.round((u.soma(vista) + totFat + totParc) * 100) / 100;
+  const totSai = Math.round((u.soma(vista) + totFat + totParc + u.soma(pagouAntes)) * 100) / 100;
   const saldo = Math.round((totEnt - totSai) * 100) / 100;
 
   // por categoria (no mês em que o dinheiro sai)
   const porCat = {};
   for (const l of [...vista, ...cartaoMes]) {
+    if (l.antecipado) continue;
     const v = l.estorno ? -Number(l.valor) : Number(l.valor);
     porCat[l.categoria_id || ''] = (porCat[l.categoria_id || ''] || 0) + v;
   }
@@ -287,6 +295,15 @@ async function telaResumo() {
         <div class="card">
           <h2>Para onde foi o dinheiro</h2>
           <div class="linha"><div class="info"><div class="tit">À vista (Pix, dinheiro, débito)</div></div><div class="valor">${dinheiro(u.soma(vista))}</div></div>
+          ${pagouAntes.map(l => {
+            const c = cartao(l.cartao_id);
+            return `<div class="linha">
+              <span class="bolinha" style="background:${c ? c.cor : '#999'}"></span>
+              <div class="info"><div class="tit">${esc(l.descricao)}</div>
+                <div class="sub">pagou antes de fechar${c ? ' · ' + esc(c.nome) : ''}</div></div>
+              <div class="valor">${dinheiro(l.valor)}</div>
+            </div>`;
+          }).join('')}
           ${fats.map(f => `
             <div class="linha clicavel" data-ir="faturas">
               <span class="bolinha" style="background:${f.cartao.cor}"></span>
@@ -363,7 +380,7 @@ async function telaLista() {
   let html = '', diaAtual = '';
   for (const l of itens) {
     if (l.data !== diaAtual) { diaAtual = l.data; html += `<div class="dia">${u.nomeDia(l.data)}</div>`; }
-    const parc = l.estorno ? ' · estorno' : (l.total_parcelas > 1 ? ` · ${l.total_parcelas}x de ${dinheiro(l.valor)}` : '');
+    const parc = l.estorno ? ' · estorno' : (l.antecipado ? ' · pagou antes' : (l.total_parcelas > 1 ? ` · ${l.total_parcelas}x de ${dinheiro(l.valor)}` : ''));
     html += `<div class="linha clicavel" data-id="${l.id}">
       <span class="bolinha" style="background:${corCat(l.categoria_id)}"></span>
       <div class="info"><div class="tit">${esc(l.descricao)}</div><div class="sub">${esc(nomeCat(l.categoria_id))} · ${esc(formaRot(l))}${parc}</div></div>
@@ -391,7 +408,7 @@ async function editarLancamento(l) {
   st.form = {
     editando: ids, tipo: l.tipo, valor, descricao: l.descricao, categoria_id: l.categoria_id, data: l.data,
     forma: l.forma, cartao_id: l.cartao_id, parcelas: l.total_parcelas || 1, recorrente_id: l.recorrente_id,
-    estorno: !!l.estorno, fatura_mes: l.fatura_mes || null
+    estorno: !!l.estorno, antecipado: !!l.antecipado, fatura_mes: l.fatura_mes || null
   };
   irPara('lancar');
 }
@@ -402,7 +419,7 @@ function formNovo() {
   const ativos = cartoesAtivos();
   let forma = ult.forma, cartao_id = ult.cartao_id;
   if (forma === 'cartao' && !ativos.some(c => c.id === cartao_id)) { cartao_id = ativos[0]?.id || null; if (!cartao_id) forma = 'pix'; }
-  return { editando: null, tipo: 'saida', valor: null, descricao: '', categoria_id: null, data: u.hojeISO(), forma, cartao_id, parcelas: 1, estorno: false, fatura_mes: null };
+  return { editando: null, tipo: 'saida', valor: null, descricao: '', categoria_id: null, data: u.hojeISO(), forma, cartao_id, parcelas: 1, estorno: false, antecipado: false, fatura_mes: null };
 }
 
 function telaLancar() {
@@ -417,6 +434,10 @@ function telaLancar() {
     if (f.estorno) {
       const m0 = f.fatura_mes ? u.mesDe(String(f.fatura_mes)) : u.mesFatura(f.data, c);
       return `Diminui a fatura que vence em <b>${u.nomeMes(m0)}</b>. Não conta como dinheiro que entrou.`;
+    }
+    if (f.antecipado) {
+      const m0 = f.fatura_mes ? u.mesDe(String(f.fatura_mes)) : u.mesFatura(f.data, c);
+      return `Sai da conta neste dia e diminui a fatura que vence em <b>${u.nomeMes(m0)}</b>.`;
     }
     const m0 = u.mesFatura(f.data, c);
     const n = Number(f.parcelas) || 1;
@@ -439,17 +460,17 @@ function telaLancar() {
       </div>
       <label class="campo"><span>${ehCartao && f.parcelas > 1 ? 'Valor total da compra' : 'Valor'}</span>
         <input type="text" inputmode="decimal" name="valor" class="valor-grande" placeholder="0,00" value="${u.valorParaCampo(f.valor)}" autocomplete="off"></label>
-      <label class="campo"><span>Descrição</span><input type="text" name="descricao" value="${esc(f.descricao)}" placeholder="${f.estorno ? 'Ex.: Devolução da loja' : (f.tipo === 'saida' ? 'Ex.: Supermercado' : 'Ex.: Salário')}" autocomplete="off"></label>
+      <label class="campo"><span>Descrição</span><input type="text" name="descricao" value="${esc(f.descricao)}" placeholder="${f.estorno ? 'Ex.: Devolução da loja' : (f.antecipado ? 'Ex.: Paguei antes de fechar' : (f.tipo === 'saida' ? 'Ex.: Supermercado' : 'Ex.: Salário'))}" autocomplete="off"></label>
       <div class="campo" style="margin-bottom:14px"><span class="dica" style="display:block;margin:0 0 6px">Categoria</span>
         <div class="chips">${cats.map(k => `<button type="button" class="chip ${f.categoria_id === k.id ? 'on' : ''}" data-cat="${k.id}"><span class="bolinha" style="background:${k.cor}"></span>${esc(k.nome)}</button>`).join('')}</div>
       </div>
       ${formas.length ? `<div class="campo" style="margin-bottom:14px"><span class="dica" style="display:block;margin:0 0 6px">Pagamento</span>
-        <div class="chips">${formas.map(x => `<button type="button" class="chip ${formaSel === x.k ? 'on' : ''}" data-forma="${x.k}">${x.cor ? `<span class="bolinha" style="background:${x.cor}"></span>` : ''}${esc(x.rot)}</button>`).join('')}${ehCartao ? `<button type="button" class="chip ${f.estorno ? 'on' : ''}" id="b-estorno">Estorno</button>` : ''}</div>
+        <div class="chips">${formas.map(x => `<button type="button" class="chip ${formaSel === x.k ? 'on' : ''}" data-forma="${x.k}">${x.cor ? `<span class="bolinha" style="background:${x.cor}"></span>` : ''}${esc(x.rot)}</button>`).join('')}${ehCartao ? `<button type="button" class="chip ${f.estorno ? 'on' : ''}" id="b-estorno">Estorno</button><button type="button" class="chip ${f.antecipado ? 'on' : ''}" id="b-antes">Paguei antes</button>` : ''}</div>
       </div>` : ''}
       <div style="display:grid;grid-template-columns:${ehCartao ? '1fr 1fr' : '1fr'};gap:10px">
-        <label class="campo" style="margin:0"><span>Data${f.estorno ? ' do estorno' : (ehCartao ? ' da compra' : '')}</span><input type="date" name="data" value="${f.data}" required></label>
-        ${ehCartao && f.estorno ? `<label class="campo" style="margin:0"><span>Fatura que diminui</span><input type="month" name="fatura" value="${(f.fatura_mes ? u.mesDe(String(f.fatura_mes)) : u.mesFatura(f.data, c)).slice(0, 7)}"></label>` : ''}
-        ${ehCartao && !f.estorno ? `<label class="campo" style="margin:0"><span>Parcelas</span><select name="parcelas">${Array.from({ length: 24 }, (_, i) => i + 1)
+        <label class="campo" style="margin:0"><span>Data${f.estorno ? ' do estorno' : (f.antecipado ? ' do pagamento' : (ehCartao ? ' da compra' : ''))}</span><input type="date" name="data" value="${f.data}" required></label>
+        ${ehCartao && (f.estorno || f.antecipado) ? `<label class="campo" style="margin:0"><span>Fatura que diminui</span><input type="month" name="fatura" value="${(f.fatura_mes ? u.mesDe(String(f.fatura_mes)) : u.mesFatura(f.data, c)).slice(0, 7)}"></label>` : ''}
+        ${ehCartao && !f.estorno && !f.antecipado ? `<label class="campo" style="margin:0"><span>Parcelas</span><select name="parcelas">${Array.from({ length: 24 }, (_, i) => i + 1)
           .map(n => `<option value="${n}" ${Number(f.parcelas) === n ? 'selected' : ''}>${n === 1 ? 'À vista (1x)' : n + 'x'}</option>`).join('')}</select></label>` : ''}
       </div>
       ${infoCartao}
@@ -470,20 +491,27 @@ function telaLancar() {
     if (form.fatura) f.fatura_mes = form.fatura.value ? form.fatura.value + '-01' : null;
   };
   $$('[data-tipo]').forEach(b => b.onclick = () => {
-    sync(); if (f.tipo !== b.dataset.tipo) { f.tipo = b.dataset.tipo; f.categoria_id = null; f.estorno = false; } telaLancar();
+    sync(); if (f.tipo !== b.dataset.tipo) { f.tipo = b.dataset.tipo; f.categoria_id = null; f.estorno = false; f.antecipado = false; } telaLancar();
   });
   $$('[data-cat]').forEach(b => b.onclick = () => { sync(); f.categoria_id = f.categoria_id === b.dataset.cat ? null : b.dataset.cat; telaLancar(); });
   $$('[data-forma]').forEach(b => b.onclick = () => {
     sync();
     const k = b.dataset.forma;
-    if (k.startsWith('c:')) { f.forma = 'cartao'; f.cartao_id = k.slice(2); } else { f.forma = k; f.cartao_id = null; f.parcelas = 1; f.estorno = false; }
+    if (k.startsWith('c:')) { f.forma = 'cartao'; f.cartao_id = k.slice(2); } else { f.forma = k; f.cartao_id = null; f.parcelas = 1; f.estorno = false; f.antecipado = false; }
     telaLancar();
   });
   const be = $('#b-estorno');
   if (be) be.onclick = () => {
     sync();
     f.estorno = !f.estorno;
-    if (f.estorno) { f.parcelas = 1; if (c && f.data) f.fatura_mes = u.mesFatura(f.data, c); }
+    if (f.estorno) { f.antecipado = false; f.parcelas = 1; if (c && f.data) f.fatura_mes = u.mesFatura(f.data, c); }
+    telaLancar();
+  };
+  const ba = $('#b-antes');
+  if (ba) ba.onclick = () => {
+    sync();
+    f.antecipado = !f.antecipado;
+    if (f.antecipado) { f.estorno = false; f.parcelas = 1; if (c && f.data) f.fatura_mes = u.mesFatura(f.data, c); }
     telaLancar();
   };
   form.data.onchange = () => { sync(); telaLancar(); };
@@ -500,7 +528,8 @@ function telaLancar() {
     if (!f.data) return erro('Informe a data.');
     if (f.tipo === 'saida' && f.forma === 'cartao' && !cartao(f.cartao_id)) return erro('Escolha o cartão.');
     if (f.estorno && !f.fatura_mes) return erro('Escolha a fatura que o estorno diminui.');
-    if (!f.descricao.trim()) f.descricao = f.categoria_id ? nomeCat(f.categoria_id) : (f.estorno ? 'Estorno' : (f.tipo === 'saida' ? 'Gasto' : 'Entrada'));
+    if (f.antecipado && !f.fatura_mes) return erro('Escolha a fatura que esse pagamento diminui.');
+    if (!f.descricao.trim()) f.descricao = f.categoria_id ? nomeCat(f.categoria_id) : (f.estorno ? 'Estorno' : (f.antecipado ? 'Paguei antes de fechar' : (f.tipo === 'saida' ? 'Gasto' : 'Entrada')));
     f.descricao = f.descricao.trim();
     const btn = $('#b-salvar'); btn.disabled = true;
     try {
@@ -565,7 +594,7 @@ async function telaFaturas() {
           <div><div class="rot">Banco</div><input type="text" inputmode="decimal" placeholder="—" data-banco value="${u.valorParaCampo(f.banco)}"></div>
           <div><div class="rot">Diferença</div><div class="val ${dif ? 'neg' : ''}">${dif == null ? '—' : (dif === 0 ? '<span class="pos">OK ✓</span>' : dinheiro(dif))}</div></div>
         </div>
-        ${f.bancoVelho ? `<div class="aviso" style="margin:0 0 10px">O valor do banco está maior que a fatura já com o estorno. As parcelas usam a soma com o estorno. Apague o Banco se ele for o total antigo.</div>` : (dif ? `<div class="aviso" style="margin:0 0 10px">${dif > 0 ? 'O banco cobrou mais que a soma: pode ser anuidade, juros, IOF ou alguma compra que faltou lançar.' : 'O banco cobrou menos que a soma: confira se algum lançamento está duplicado ou no cartão errado.'}</div>` : '')}
+        ${f.bancoVelho ? `<div class="aviso" style="margin:0 0 10px">O valor do banco está maior que a fatura já com o estorno ou o pagamento de antes. Apague o Banco se ele for o total antigo.</div>` : (dif ? `<div class="aviso" style="margin:0 0 10px">${dif > 0 ? 'O banco cobrou mais que a soma: pode ser anuidade, juros, IOF ou alguma compra que faltou lançar.' : 'O banco cobrou menos que a soma: confira se algum lançamento está duplicado ou no cartão errado.'}</div>` : '')}
         ${f.plano.length ? '' : `<button class="botao pq ${f.status === 'paga' ? 'sec' : ''}" data-pagar style="width:100%;margin-bottom:6px">${f.status === 'paga' ? 'Desmarcar pagamento' : 'Marcar como paga'}</button>`}
         ${f.plano.length ? `
           <div class="aviso info" style="margin:0 0 10px">Pagou ${dinheiro(f.reg.valor_pago)} agora. ${f.plano.length} vezes de ${dinheiro(f.plano[0].valor)}, a primeira em ${u.nomeMes(f.plano[0].mes)}.</div>
@@ -587,8 +616,8 @@ async function telaFaturas() {
           <div class="linha clicavel" data-id="${l.id}">
             <span class="bolinha" style="background:${corCat(l.categoria_id)}"></span>
             <div class="info"><div class="tit">${esc(l.descricao)}</div>
-              <div class="sub">${l.estorno ? 'Estorno · ' : ''}${u.ddmm(l.data)} · ${esc(nomeCat(l.categoria_id))}${l.total_parcelas > 1 ? ` · parcela ${l.parcela}/${l.total_parcelas}` : ''}</div></div>
-            <div class="valor ${l.estorno ? 'pos' : ''}">${l.estorno ? '− ' : ''}${dinheiro(l.valor)}</div></div>`).join('') : '<div class="vazio">Nenhum lançamento nesta fatura.</div>'}
+              <div class="sub">${l.estorno ? 'Estorno · ' : (l.antecipado ? 'Pagou antes · ' : '')}${u.ddmm(l.data)} · ${esc(nomeCat(l.categoria_id))}${l.total_parcelas > 1 ? ` · parcela ${l.parcela}/${l.total_parcelas}` : ''}</div></div>
+            <div class="valor ${l.estorno || l.antecipado ? 'pos' : ''}">${l.estorno || l.antecipado ? '− ' : ''}${dinheiro(l.valor)}</div></div>`).join('') : '<div class="vazio">Nenhum lançamento nesta fatura.</div>'}
       </div>`;
     }).join('')}</div>` : '<div class="card vazio">Nenhum cartão cadastrado. Cadastre em Ajustes.</div>'}`);
 
@@ -843,7 +872,7 @@ async function exportarCSV() {
   const q = s => `"${String(s ?? '').replace(/"/g, '""')}"`;
   const linhas = [['Data', 'Tipo', 'Descrição', 'Categoria', 'Pagamento', 'Parcela', 'Mês da fatura', 'Valor'].join(';')];
   for (const l of todos) {
-    linhas.push([u.ddmm(l.data) + '/' + l.data.slice(0, 4), l.estorno ? 'Estorno' : (l.tipo === 'entrada' ? 'Entrada' : 'Saída'), q(l.descricao), q(nomeCat(l.categoria_id)),
+    linhas.push([u.ddmm(l.data) + '/' + l.data.slice(0, 4), l.estorno ? 'Estorno' : (l.antecipado ? 'Pagou antes' : (l.tipo === 'entrada' ? 'Entrada' : 'Saída')), q(l.descricao), q(nomeCat(l.categoria_id)),
       q(formaRot(l)), l.total_parcelas > 1 ? `${l.parcela}/${l.total_parcelas}` : '', l.fatura_mes ? l.fatura_mes.slice(5, 7) + '/' + l.fatura_mes.slice(0, 4) : '',
       String(l.valor.toFixed(2)).replace('.', ',')].join(';'));
   }

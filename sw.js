@@ -1,5 +1,5 @@
 // Service worker: guarda as telas para abrir rápido; sempre tenta a versão nova primeiro.
-const CACHE = 'gastos-v4';
+const CACHE = 'gastos-v5';
 const ARQUIVOS = ['./', 'index.html', 'styles.css', 'config.js', 'app.js', 'db.js', 'util.js',
   'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
