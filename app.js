@@ -163,22 +163,27 @@ function resumoFaturas(cartaoMes, faturas, mes) {
     .map(c => {
       const itens = cartaoMes.filter(l => l.cartao_id === c.id).sort((a, b) => a.data.localeCompare(b.data));
       const reg = faturas.find(f => f.cartao_id === c.id) || null;
-      const calculado = u.soma(itens);
+      const calculado = u.soma(itens, l => l.estorno ? -Number(l.valor) : Number(l.valor));
       const banco = reg && reg.valor_banco != null ? reg.valor_banco : null;
       const fechaEm = u.diaNoMes(u.mesFechamento(mes, c), c.dia_fechamento);
       const venceEm = u.diaNoMes(mes, c.dia_vencimento);
-      const usado = banco ?? calculado;
+      const temEstorno = itens.some(l => l.estorno);
+      const bancoVelho = temEstorno && banco != null && banco > calculado + 0.009;
+      const usado = banco == null || bancoVelho ? calculado : banco;
       const plano = parcelasDa(reg);
       const status = plano.length ? 'parcial' : (reg && reg.paga ? 'paga' : (u.hojeISO() >= fechaEm ? 'fechada' : 'aberta'));
       const saiAgora = plano.length ? Number(reg.valor_pago) : usado;
-      return { cartao: c, itens, reg, calculado, banco, usado, saiAgora, plano, fechaEm, venceEm, status };
+      return { cartao: c, itens, reg, calculado, banco, bancoVelho, usado, saiAgora, plano, fechaEm, venceEm, status };
     });
 }
 function parcelasDa(reg) {
-  if (!reg || reg.parcelado_resto == null || !(Number(reg.parcelado_vezes) >= 2) || !reg.parcelado_inicio) return [];
+  if (!reg || !(Number(reg.parcelado_vezes) >= 2) || !reg.parcelado_inicio) return [];
   const n = Number(reg.parcelado_vezes);
   const inicio = u.mesDe(String(reg.parcelado_inicio));
-  return u.dividir(Number(reg.parcelado_resto), n).map((v, i) => ({
+  const lista = Array.isArray(reg.parcelado_valores) ? reg.parcelado_valores.map(Number) : [];
+  const vals = lista.length === n && lista.every(v => v > 0) ? lista : (reg.parcelado_resto == null ? [] : u.dividir(Number(reg.parcelado_resto), n));
+  if (!vals.length) return [];
+  return vals.map((v, i) => ({
     mes: u.addMeses(inicio, i), valor: v, i: i + 1, n,
     cartao_id: reg.cartao_id, origem: u.mesDe(String(reg.mes))
   }));
@@ -188,10 +193,34 @@ async function salvarFatura(cartaoId, mes, patch) {
   if (reg) return db.update('faturas', reg.id, patch);
   return (await db.insert('faturas', [{ cartao_id: cartaoId, mes, ...patch }]))[0];
 }
+async function acertarParcelas(fats) {
+  let mudou = false;
+  for (const f of fats) {
+    const reg = f.reg;
+    if (!reg || reg.valor_pago == null || !(Number(reg.parcelado_vezes) >= 2)) continue;
+    if (Array.isArray(reg.parcelado_valores) && reg.parcelado_valores.length) continue;
+    const resto = Math.round((f.usado - Number(reg.valor_pago)) * 100) / 100;
+    const atual = reg.parcelado_resto == null ? null : Number(reg.parcelado_resto);
+    if (!(resto > 0)) {
+      await db.update('faturas', reg.id, { parcelado_resto: null, parcelado_vezes: null, parcelado_inicio: null });
+      mudou = true;
+    } else if (atual == null || Math.round(atual * 100) !== Math.round(resto * 100)) {
+      await db.update('faturas', reg.id, { parcelado_resto: resto });
+      mudou = true;
+    }
+  }
+  return mudou;
+}
 
 /** Monta as linhas a gravar para um lançamento (gera as parcelas do cartão). */
 function montarLinhas(f) {
   const base = { tipo: f.tipo, data: f.data, descricao: f.descricao, categoria_id: f.categoria_id || null, recorrente_id: f.recorrente_id || null };
+  if (f.estorno && f.tipo === 'saida' && f.forma === 'cartao') {
+    const c = cartao(f.cartao_id);
+    const fatura = f.fatura_mes ? u.mesDe(String(f.fatura_mes)) : u.mesFatura(f.data, c);
+    return [{ ...base, valor: f.valor, forma: 'cartao', cartao_id: c.id, fatura_mes: fatura,
+      compra_id: null, parcela: 1, total_parcelas: 1, estorno: true }];
+  }
   if (f.tipo === 'saida' && f.forma === 'cartao') {
     const c = cartao(f.cartao_id);
     const m0 = u.mesFatura(f.data, c);
@@ -199,11 +228,11 @@ function montarLinhas(f) {
     const compra_id = uuid();
     return u.dividir(f.valor, n).map((v, i) => ({
       ...base, valor: v, forma: 'cartao', cartao_id: c.id, fatura_mes: u.addMeses(m0, i),
-      compra_id, parcela: i + 1, total_parcelas: n
+      compra_id, parcela: i + 1, total_parcelas: n, estorno: false
     }));
   }
   return [{ ...base, valor: f.valor, forma: f.tipo === 'entrada' ? (f.forma === 'cartao' ? 'pix' : f.forma) : f.forma,
-    cartao_id: null, fatura_mes: null, compra_id: null, parcela: 1, total_parcelas: 1 }];
+    cartao_id: null, fatura_mes: null, compra_id: null, parcela: 1, total_parcelas: 1, estorno: false }];
 }
 
 // ------------------------------------------------------------------ RESUMO
@@ -217,6 +246,7 @@ async function telaResumo() {
   const entradas = doMes.filter(l => l.tipo === 'entrada');
   const vista = doMes.filter(l => l.tipo === 'saida' && l.forma !== 'cartao');
   const fats = resumoFaturas(cartaoMes, faturas, mes);
+  if (await acertarParcelas(fats)) return render();
   const doParcelamento = todasFaturas.flatMap(parcelasDa);
   const neste = doParcelamento.filter(p => p.mes === mes);
   const totEnt = u.soma(entradas);
@@ -227,7 +257,10 @@ async function telaResumo() {
 
   // por categoria (no mês em que o dinheiro sai)
   const porCat = {};
-  for (const l of [...vista, ...cartaoMes]) porCat[l.categoria_id || ''] = (porCat[l.categoria_id || ''] || 0) + l.valor;
+  for (const l of [...vista, ...cartaoMes]) {
+    const v = l.estorno ? -Number(l.valor) : Number(l.valor);
+    porCat[l.categoria_id || ''] = (porCat[l.categoria_id || ''] || 0) + v;
+  }
   const cats = Object.entries(porCat).map(([id, v]) => ({ id, v: Math.round(v * 100) / 100 })).sort((a, b) => b.v - a.v);
   const maxCat = cats.length ? cats[0].v : 1;
 
@@ -330,14 +363,14 @@ async function telaLista() {
   let html = '', diaAtual = '';
   for (const l of itens) {
     if (l.data !== diaAtual) { diaAtual = l.data; html += `<div class="dia">${u.nomeDia(l.data)}</div>`; }
-    const parc = l.total_parcelas > 1 ? ` · ${l.total_parcelas}x de ${dinheiro(l.valor)}` : '';
+    const parc = l.estorno ? ' · estorno' : (l.total_parcelas > 1 ? ` · ${l.total_parcelas}x de ${dinheiro(l.valor)}` : '');
     html += `<div class="linha clicavel" data-id="${l.id}">
       <span class="bolinha" style="background:${corCat(l.categoria_id)}"></span>
       <div class="info"><div class="tit">${esc(l.descricao)}</div><div class="sub">${esc(nomeCat(l.categoria_id))} · ${esc(formaRot(l))}${parc}</div></div>
-      <div class="valor ${l.tipo === 'entrada' ? 'pos' : ''}">${l.tipo === 'entrada' ? '+' : '−'} ${dinheiro(l.total)}</div></div>`;
+      <div class="valor ${l.tipo === 'entrada' || l.estorno ? 'pos' : ''}">${l.estorno ? '−' : (l.tipo === 'entrada' ? '+' : '−')} ${dinheiro(l.total)}</div></div>`;
   }
   const totE = u.soma(itens.filter(l => l.tipo === 'entrada'), l => l.total);
-  const totS = u.soma(itens.filter(l => l.tipo === 'saida'), l => l.total);
+  const totS = u.soma(itens.filter(l => l.tipo === 'saida' && !l.estorno), l => l.total);
 
   casca('Lançamentos', `
     <div class="filtros">${filtros.map(([id, rot]) => `<button class="chip ${f === id ? 'on' : ''}" data-f="${id}">${esc(rot)}</button>`).join('')}</div>
@@ -357,7 +390,8 @@ async function editarLancamento(l) {
   }
   st.form = {
     editando: ids, tipo: l.tipo, valor, descricao: l.descricao, categoria_id: l.categoria_id, data: l.data,
-    forma: l.forma, cartao_id: l.cartao_id, parcelas: l.total_parcelas || 1, recorrente_id: l.recorrente_id
+    forma: l.forma, cartao_id: l.cartao_id, parcelas: l.total_parcelas || 1, recorrente_id: l.recorrente_id,
+    estorno: !!l.estorno, fatura_mes: l.fatura_mes || null
   };
   irPara('lancar');
 }
@@ -368,7 +402,7 @@ function formNovo() {
   const ativos = cartoesAtivos();
   let forma = ult.forma, cartao_id = ult.cartao_id;
   if (forma === 'cartao' && !ativos.some(c => c.id === cartao_id)) { cartao_id = ativos[0]?.id || null; if (!cartao_id) forma = 'pix'; }
-  return { editando: null, tipo: 'saida', valor: null, descricao: '', categoria_id: null, data: u.hojeISO(), forma, cartao_id, parcelas: 1 };
+  return { editando: null, tipo: 'saida', valor: null, descricao: '', categoria_id: null, data: u.hojeISO(), forma, cartao_id, parcelas: 1, estorno: false, fatura_mes: null };
 }
 
 function telaLancar() {
@@ -380,6 +414,10 @@ function telaLancar() {
 
   const textoCartao = () => {
     if (!c || !f.data) return '';
+    if (f.estorno) {
+      const m0 = f.fatura_mes ? u.mesDe(String(f.fatura_mes)) : u.mesFatura(f.data, c);
+      return `Diminui a fatura que vence em <b>${u.nomeMes(m0)}</b>. Não conta como dinheiro que entrou.`;
+    }
     const m0 = u.mesFatura(f.data, c);
     const n = Number(f.parcelas) || 1;
     const vals = !isNaN(f.valor) && f.valor > 0 ? u.dividir(f.valor, n) : null;
@@ -401,16 +439,17 @@ function telaLancar() {
       </div>
       <label class="campo"><span>${ehCartao && f.parcelas > 1 ? 'Valor total da compra' : 'Valor'}</span>
         <input type="text" inputmode="decimal" name="valor" class="valor-grande" placeholder="0,00" value="${u.valorParaCampo(f.valor)}" autocomplete="off"></label>
-      <label class="campo"><span>Descrição</span><input type="text" name="descricao" value="${esc(f.descricao)}" placeholder="${f.tipo === 'saida' ? 'Ex.: Supermercado' : 'Ex.: Salário'}" autocomplete="off"></label>
+      <label class="campo"><span>Descrição</span><input type="text" name="descricao" value="${esc(f.descricao)}" placeholder="${f.estorno ? 'Ex.: Devolução da loja' : (f.tipo === 'saida' ? 'Ex.: Supermercado' : 'Ex.: Salário')}" autocomplete="off"></label>
       <div class="campo" style="margin-bottom:14px"><span class="dica" style="display:block;margin:0 0 6px">Categoria</span>
         <div class="chips">${cats.map(k => `<button type="button" class="chip ${f.categoria_id === k.id ? 'on' : ''}" data-cat="${k.id}"><span class="bolinha" style="background:${k.cor}"></span>${esc(k.nome)}</button>`).join('')}</div>
       </div>
       ${formas.length ? `<div class="campo" style="margin-bottom:14px"><span class="dica" style="display:block;margin:0 0 6px">Pagamento</span>
-        <div class="chips">${formas.map(x => `<button type="button" class="chip ${formaSel === x.k ? 'on' : ''}" data-forma="${x.k}">${x.cor ? `<span class="bolinha" style="background:${x.cor}"></span>` : ''}${esc(x.rot)}</button>`).join('')}</div>
+        <div class="chips">${formas.map(x => `<button type="button" class="chip ${formaSel === x.k ? 'on' : ''}" data-forma="${x.k}">${x.cor ? `<span class="bolinha" style="background:${x.cor}"></span>` : ''}${esc(x.rot)}</button>`).join('')}${ehCartao ? `<button type="button" class="chip ${f.estorno ? 'on' : ''}" id="b-estorno">Estorno</button>` : ''}</div>
       </div>` : ''}
       <div style="display:grid;grid-template-columns:${ehCartao ? '1fr 1fr' : '1fr'};gap:10px">
-        <label class="campo" style="margin:0"><span>Data${ehCartao ? ' da compra' : ''}</span><input type="date" name="data" value="${f.data}" required></label>
-        ${ehCartao ? `<label class="campo" style="margin:0"><span>Parcelas</span><select name="parcelas">${Array.from({ length: 24 }, (_, i) => i + 1)
+        <label class="campo" style="margin:0"><span>Data${f.estorno ? ' do estorno' : (ehCartao ? ' da compra' : '')}</span><input type="date" name="data" value="${f.data}" required></label>
+        ${ehCartao && f.estorno ? `<label class="campo" style="margin:0"><span>Fatura que diminui</span><input type="month" name="fatura" value="${(f.fatura_mes ? u.mesDe(String(f.fatura_mes)) : u.mesFatura(f.data, c)).slice(0, 7)}"></label>` : ''}
+        ${ehCartao && !f.estorno ? `<label class="campo" style="margin:0"><span>Parcelas</span><select name="parcelas">${Array.from({ length: 24 }, (_, i) => i + 1)
           .map(n => `<option value="${n}" ${Number(f.parcelas) === n ? 'selected' : ''}>${n === 1 ? 'À vista (1x)' : n + 'x'}</option>`).join('')}</select></label>` : ''}
       </div>
       ${infoCartao}
@@ -428,17 +467,25 @@ function telaLancar() {
     f.descricao = form.descricao.value;
     f.data = form.data.value;
     if (form.parcelas) f.parcelas = Number(form.parcelas.value);
+    if (form.fatura) f.fatura_mes = form.fatura.value ? form.fatura.value + '-01' : null;
   };
   $$('[data-tipo]').forEach(b => b.onclick = () => {
-    sync(); if (f.tipo !== b.dataset.tipo) { f.tipo = b.dataset.tipo; f.categoria_id = null; } telaLancar();
+    sync(); if (f.tipo !== b.dataset.tipo) { f.tipo = b.dataset.tipo; f.categoria_id = null; f.estorno = false; } telaLancar();
   });
   $$('[data-cat]').forEach(b => b.onclick = () => { sync(); f.categoria_id = f.categoria_id === b.dataset.cat ? null : b.dataset.cat; telaLancar(); });
   $$('[data-forma]').forEach(b => b.onclick = () => {
     sync();
     const k = b.dataset.forma;
-    if (k.startsWith('c:')) { f.forma = 'cartao'; f.cartao_id = k.slice(2); } else { f.forma = k; f.cartao_id = null; f.parcelas = 1; }
+    if (k.startsWith('c:')) { f.forma = 'cartao'; f.cartao_id = k.slice(2); } else { f.forma = k; f.cartao_id = null; f.parcelas = 1; f.estorno = false; }
     telaLancar();
   });
+  const be = $('#b-estorno');
+  if (be) be.onclick = () => {
+    sync();
+    f.estorno = !f.estorno;
+    if (f.estorno) { f.parcelas = 1; if (c && f.data) f.fatura_mes = u.mesFatura(f.data, c); }
+    telaLancar();
+  };
   form.data.onchange = () => { sync(); telaLancar(); };
   if (form.parcelas) form.parcelas.onchange = () => { sync(); telaLancar(); };
   form.valor.oninput = () => { sync(); const el = $('#info-cartao'); if (el) el.innerHTML = textoCartao(); };
@@ -452,13 +499,23 @@ function telaLancar() {
     if (isNaN(f.valor) || f.valor <= 0) return erro('Informe um valor maior que zero.');
     if (!f.data) return erro('Informe a data.');
     if (f.tipo === 'saida' && f.forma === 'cartao' && !cartao(f.cartao_id)) return erro('Escolha o cartão.');
-    if (!f.descricao.trim()) f.descricao = f.categoria_id ? nomeCat(f.categoria_id) : (f.tipo === 'saida' ? 'Gasto' : 'Entrada');
+    if (f.estorno && !f.fatura_mes) return erro('Escolha a fatura que o estorno diminui.');
+    if (!f.descricao.trim()) f.descricao = f.categoria_id ? nomeCat(f.categoria_id) : (f.estorno ? 'Estorno' : (f.tipo === 'saida' ? 'Gasto' : 'Entrada'));
     f.descricao = f.descricao.trim();
     const btn = $('#b-salvar'); btn.disabled = true;
     try {
       await tentar(async () => {
-        await db.insert('lancamentos', montarLinhas(f));
+        const antigos = f.editando ? await db.list('lancamentos', { in: { id: f.editando } }) : [];
+        const linhas = montarLinhas(f);
+        await db.insert('lancamentos', linhas);
         if (f.editando) await db.remove('lancamentos', { in: { id: f.editando } });
+        const pares = new Map();
+        for (const l of [...antigos, ...linhas]) if (l.forma === 'cartao' && l.cartao_id && l.fatura_mes) pares.set(l.cartao_id + l.fatura_mes, [l.cartao_id, l.fatura_mes]);
+        for (const [cartaoId, mesFat] of pares.values()) {
+          const itens = await db.list('lancamentos', { eq: { forma: 'cartao', cartao_id: cartaoId, fatura_mes: mesFat } });
+          const regs = await db.list('faturas', { eq: { cartao_id: cartaoId, mes: mesFat } });
+          await acertarParcelas(resumoFaturas(itens, regs, mesFat).filter(x => x.cartao.id === cartaoId));
+        }
       });
     } catch { btn.disabled = false; return; }
     if (f.tipo === 'saida') ls.set('cg_ultima_forma', { forma: f.forma, cartao_id: f.cartao_id });
@@ -471,7 +528,17 @@ function telaLancar() {
   if (bx) bx.onclick = async () => {
     const n = f.editando.length;
     if (!await confirmar(n > 1 ? `Excluir a compra e as ${n} parcelas?` : 'Excluir este lançamento?')) return;
-    await tentar(() => db.remove('lancamentos', { in: { id: f.editando } }), 'Não foi possível excluir');
+    await tentar(async () => {
+      const antigos = await db.list('lancamentos', { in: { id: f.editando } });
+      await db.remove('lancamentos', { in: { id: f.editando } });
+      const pares = new Map();
+      for (const l of antigos) if (l.forma === 'cartao' && l.cartao_id && l.fatura_mes) pares.set(l.cartao_id + l.fatura_mes, [l.cartao_id, l.fatura_mes]);
+      for (const [cartaoId, mesFat] of pares.values()) {
+        const itens = await db.list('lancamentos', { eq: { forma: 'cartao', cartao_id: cartaoId, fatura_mes: mesFat } });
+        const regs = await db.list('faturas', { eq: { cartao_id: cartaoId, mes: mesFat } });
+        await acertarParcelas(resumoFaturas(itens, regs, mesFat).filter(x => x.cartao.id === cartaoId));
+      }
+    }, 'Não foi possível excluir');
     toast('Lançamento excluído'); st.form = null; irPara('lista');
   };
   const bc = $('#b-cancelar');
@@ -483,6 +550,7 @@ async function telaFaturas() {
   const mes = st.mes;
   const { cartaoMes, faturas } = await dadosMes(mes);
   const fats = resumoFaturas(cartaoMes, faturas, mes);
+  if (await acertarParcelas(fats)) return render();
 
   casca('Faturas', `
     <div class="dica" style="margin:0 0 12px">Faturas que vencem em <b>${u.nomeMes(mes)}</b>. Use as setas para ver outros meses.</div>
@@ -497,26 +565,30 @@ async function telaFaturas() {
           <div><div class="rot">Banco</div><input type="text" inputmode="decimal" placeholder="—" data-banco value="${u.valorParaCampo(f.banco)}"></div>
           <div><div class="rot">Diferença</div><div class="val ${dif ? 'neg' : ''}">${dif == null ? '—' : (dif === 0 ? '<span class="pos">OK ✓</span>' : dinheiro(dif))}</div></div>
         </div>
-        ${dif ? `<div class="aviso" style="margin:0 0 10px">${dif > 0 ? 'O banco cobrou mais que a soma: pode ser anuidade, juros, IOF ou alguma compra que faltou lançar.' : 'O banco cobrou menos que a soma: confira se algum lançamento está duplicado ou no cartão errado.'}</div>` : ''}
+        ${f.bancoVelho ? `<div class="aviso" style="margin:0 0 10px">O valor do banco está maior que a fatura já com o estorno. As parcelas usam a soma com o estorno. Apague o Banco se ele for o total antigo.</div>` : (dif ? `<div class="aviso" style="margin:0 0 10px">${dif > 0 ? 'O banco cobrou mais que a soma: pode ser anuidade, juros, IOF ou alguma compra que faltou lançar.' : 'O banco cobrou menos que a soma: confira se algum lançamento está duplicado ou no cartão errado.'}</div>` : '')}
         ${f.plano.length ? '' : `<button class="botao pq ${f.status === 'paga' ? 'sec' : ''}" data-pagar style="width:100%;margin-bottom:6px">${f.status === 'paga' ? 'Desmarcar pagamento' : 'Marcar como paga'}</button>`}
         ${f.plano.length ? `
-          <div class="aviso info" style="margin:0 0 10px">Pagou ${dinheiro(f.reg.valor_pago)} agora. O resto, ${dinheiro(f.reg.parcelado_resto)}, ficou em ${f.plano.length} vezes. A primeira entra em ${u.nomeMes(f.plano[0].mes)}.</div>
+          <div class="aviso info" style="margin:0 0 10px">Pagou ${dinheiro(f.reg.valor_pago)} agora. ${f.plano.length} vezes de ${dinheiro(f.plano[0].valor)}, a primeira em ${u.nomeMes(f.plano[0].mes)}.</div>
+          <label class="campo"><span>Valor da parcela</span><input type="text" inputmode="decimal" data-parcela value="${u.valorParaCampo(f.plano[0].valor)}"></label>
+          <button class="botao pq" data-salvar-valores style="width:100%;margin-bottom:8px">Salvar valor</button>
           <button class="botao pq sec" data-desfazer style="width:100%;margin-bottom:10px">Desfazer parcelamento</button>
         ` : `
-          <div class="dica">Pagou só uma parte e parcelou o resto? O mês fica só com o que saiu agora.</div>
+          <div class="dica">Pagou só uma parte? Coloca o valor de uma parcela, com os juros. Ele se repete em todas as vezes.</div>
           <div class="fatura-tot">
             <div><div class="rot">Paguei agora</div><input type="text" inputmode="decimal" data-pago placeholder="2500"></div>
             <div><div class="rot">Vezes</div><input type="text" inputmode="numeric" data-vezes placeholder="6"></div>
             <div><div class="rot">1ª parcela</div><input type="month" data-inicio value="${u.addMeses(mes, 1).slice(0, 7)}"></div>
           </div>
+          <label class="campo"><span>Valor da parcela</span><input type="text" inputmode="decimal" data-parcela placeholder="com juros"></label>
+          <div class="dica" data-previa style="margin-top:0">O mesmo valor entra em cada mês.</div>
           <button class="botao pq sec" data-parcelar style="width:100%;margin-bottom:10px">Lançar parcelas</button>
         `}
         ${f.itens.length ? f.itens.map(l => `
           <div class="linha clicavel" data-id="${l.id}">
             <span class="bolinha" style="background:${corCat(l.categoria_id)}"></span>
             <div class="info"><div class="tit">${esc(l.descricao)}</div>
-              <div class="sub">${u.ddmm(l.data)} · ${esc(nomeCat(l.categoria_id))}${l.total_parcelas > 1 ? ` · parcela ${l.parcela}/${l.total_parcelas}` : ''}</div></div>
-            <div class="valor">${dinheiro(l.valor)}</div></div>`).join('') : '<div class="vazio">Nenhum lançamento nesta fatura.</div>'}
+              <div class="sub">${l.estorno ? 'Estorno · ' : ''}${u.ddmm(l.data)} · ${esc(nomeCat(l.categoria_id))}${l.total_parcelas > 1 ? ` · parcela ${l.parcela}/${l.total_parcelas}` : ''}</div></div>
+            <div class="valor ${l.estorno ? 'pos' : ''}">${l.estorno ? '− ' : ''}${dinheiro(l.valor)}</div></div>`).join('') : '<div class="vazio">Nenhum lançamento nesta fatura.</div>'}
       </div>`;
     }).join('')}</div>` : '<div class="card vazio">Nenhum cartão cadastrado. Cadastre em Ajustes.</div>'}`);
 
@@ -537,28 +609,58 @@ async function telaFaturas() {
       toast(paga ? 'Fatura marcada como paga' : 'Pagamento desmarcado');
       render();
     };
+    const repetir = vezes => {
+      const cada = u.lerValor($('[data-parcela]', card).value);
+      if (!(cada > 0) || isNaN(cada)) return null;
+      return { cada, vals: Array.from({ length: vezes }, () => cada), resto: Math.round(cada * vezes * 100) / 100 };
+    };
+    const previa = $('[data-previa]', card);
+    const atualizarPrevia = () => {
+      if (!previa) return;
+      const vezes = Number(String($('[data-vezes]', card).value).replace(/\D/g, ''));
+      const inicio = $('[data-inicio]', card).value;
+      const r = repetir(vezes);
+      if (!(vezes >= 2) || !inicio || !r) { previa.textContent = 'O mesmo valor entra em cada mês.'; return; }
+      const fim = u.addMeses(inicio + '-01', vezes - 1);
+      previa.textContent = `${vezes} vezes de ${dinheiro(r.cada)}, de ${u.nomeMes(inicio + '-01')} até ${u.nomeMes(fim)}.`;
+    };
+    if (previa) {
+      $('[data-vezes]', card).oninput = atualizarPrevia;
+      $('[data-inicio]', card).onchange = atualizarPrevia;
+      $('[data-parcela]', card).oninput = atualizarPrevia;
+    }
     const bp = $('[data-parcelar]', card);
     if (bp) bp.onclick = async () => {
       const pago = u.lerValor($('[data-pago]', card).value);
       const vezes = Number(String($('[data-vezes]', card).value).replace(/\D/g, ''));
       const inicio = $('[data-inicio]', card).value;
+      const r = repetir(vezes);
       if (!(pago > 0) || isNaN(pago)) return toast('Coloca quanto pagou agora');
-      if (!(f.usado > pago)) return toast('O valor pago tem que ser menor que a fatura. Confira o valor do banco.');
       if (!(vezes >= 2 && vezes <= 24)) return toast('Coloca em quantas vezes ficou o resto, de 2 a 24');
       if (!inicio) return toast('Escolhe o mês da primeira parcela');
-      const resto = Math.round((f.usado - pago) * 100) / 100;
+      if (!r) return toast('Coloca o valor de uma parcela, já com os juros');
       await tentar(() => salvarFatura(id, mes, {
-        valor_pago: pago, parcelado_vezes: vezes, parcelado_inicio: inicio + '-01', parcelado_resto: resto,
+        valor_pago: pago, parcelado_vezes: vezes, parcelado_inicio: inicio + '-01',
+        parcelado_resto: r.resto, parcelado_valores: r.vals,
         paga: true, data_pagamento: u.hojeISO()
       }));
       toast('Parcelas lançadas');
+      render();
+    };
+    const bsv = $('[data-salvar-valores]', card);
+    if (bsv) bsv.onclick = async () => {
+      const vezes = f.plano.length;
+      const r = repetir(vezes);
+      if (!r) return toast('Coloca o valor de uma parcela, já com os juros');
+      await tentar(() => salvarFatura(id, mes, { parcelado_resto: r.resto, parcelado_valores: r.vals }));
+      toast('Valor salvo');
       render();
     };
     const bd = $('[data-desfazer]', card);
     if (bd) bd.onclick = async () => {
       if (!await confirmar('Desfazer o parcelamento desta fatura?')) return;
       await tentar(() => salvarFatura(id, mes, {
-        valor_pago: null, parcelado_vezes: null, parcelado_inicio: null, parcelado_resto: null,
+        valor_pago: null, parcelado_vezes: null, parcelado_inicio: null, parcelado_resto: null, parcelado_valores: null,
         paga: false, data_pagamento: null
       }));
       toast('Parcelamento desfeito');
@@ -741,7 +843,7 @@ async function exportarCSV() {
   const q = s => `"${String(s ?? '').replace(/"/g, '""')}"`;
   const linhas = [['Data', 'Tipo', 'Descrição', 'Categoria', 'Pagamento', 'Parcela', 'Mês da fatura', 'Valor'].join(';')];
   for (const l of todos) {
-    linhas.push([u.ddmm(l.data) + '/' + l.data.slice(0, 4), l.tipo === 'entrada' ? 'Entrada' : 'Saída', q(l.descricao), q(nomeCat(l.categoria_id)),
+    linhas.push([u.ddmm(l.data) + '/' + l.data.slice(0, 4), l.estorno ? 'Estorno' : (l.tipo === 'entrada' ? 'Entrada' : 'Saída'), q(l.descricao), q(nomeCat(l.categoria_id)),
       q(formaRot(l)), l.total_parcelas > 1 ? `${l.parcela}/${l.total_parcelas}` : '', l.fatura_mes ? l.fatura_mes.slice(5, 7) + '/' + l.fatura_mes.slice(0, 4) : '',
       String(l.valor.toFixed(2)).replace('.', ',')].join(';'));
   }
