@@ -57,6 +57,8 @@ create table if not exists lancamentos (
   parcela         int not null default 1,
   total_parcelas  int not null default 1,
   recorrente_id   uuid references recorrentes(id) on delete set null,
+  estorno         boolean not null default false,
+  antecipado      boolean not null default false,
   criado_por      uuid default auth.uid(),
   criado_em       timestamptz not null default now(),
   check (forma <> 'cartao' or (cartao_id is not null and fatura_mes is not null))
@@ -77,6 +79,7 @@ create table if not exists faturas (
   parcelado_vezes int,
   parcelado_inicio date,
   parcelado_resto numeric(12,2),
+  parcelado_valores jsonb,
   criado_em       timestamptz not null default now(),
   unique (cartao_id, mes)
 );
