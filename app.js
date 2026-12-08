@@ -112,8 +112,7 @@ const POTES_PADRAO = [
   { nome: 'Essenciais', pct: 60, cor: '#0f766e', ordem: 1, divida: false, cats: ['Mercado', 'Casa', 'Contas fixas', 'Transporte', 'Saúde'] },
   { nome: 'Parcelas e dívidas', pct: 10, cor: '#b45309', ordem: 2, divida: true, cats: [] },
   { nome: 'Viver o depois', pct: 10, cor: '#1d4ed8', ordem: 3, divida: false, cats: [] },
-  { nome: 'Viver o agora', pct: 10, cor: '#db2777', ordem: 4, divida: false, cats: ['Lazer', 'Compras'] },
-  { nome: 'Livre', pct: 10, cor: '#64748b', ordem: 5, divida: false, cats: ['Outros'] }
+  { nome: 'Viver o agora', pct: 20, cor: '#db2777', ordem: 4, divida: false, cats: ['Lazer', 'Compras'] }
 ];
 async function garantirPotes() {
   let potes = await db.list('potes');
@@ -127,6 +126,16 @@ async function garantirPotes() {
       }
     }
     st.cats = (await db.list('categorias')).sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
+  } else {
+    const agora = potes.find(p => p.nome === 'Viver o agora');
+    const livre = potes.find(p => p.nome === 'Livre');
+    const essencial = potes.find(p => p.nome === 'Essenciais' && Number(p.pct) === 60);
+    const depois = potes.find(p => p.nome === 'Viver o depois' && Number(p.pct) === 10);
+    if (agora && Number(agora.pct) === 10 && livre && Number(livre.pct) === 10 && essencial && depois && potes.length === 5) {
+      await db.update('potes', agora.id, { pct: 20 });
+      await db.remove('potes', { eq: { id: livre.id } });
+      potes = await db.list('potes');
+    }
   }
   return potes.sort((a, b) => a.ordem - b.ordem || a.nome.localeCompare(b.nome, 'pt-BR'));
 }
