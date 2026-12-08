@@ -9,7 +9,8 @@ const st = {
   mes: u.mesAtual(),
   cats: [], cartoes: [], recorrentes: [],
   filtro: 'todos',
-  form: null          // formulário de lançamento em edição
+  form: null,
+  potes: []
 };
 const app = document.getElementById('app');
 const ls = {
@@ -103,6 +104,50 @@ async function carregarBase() {
   st.cats = cats.sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
   st.cartoes = cartoes.sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
   st.recorrentes = recs.sort((a, b) => a.dia - b.dia);
+  try { st.potes = await garantirPotes(); }
+  catch { st.potes = []; }
+}
+
+const POTES_PADRAO = [
+  { nome: 'Essenciais', pct: 60, cor: '#0f766e', ordem: 1, divida: false, cats: ['Mercado', 'Casa', 'Contas fixas', 'Transporte', 'Saúde'] },
+  { nome: 'Parcelas e dívidas', pct: 10, cor: '#b45309', ordem: 2, divida: true, cats: [] },
+  { nome: 'Viver o depois', pct: 10, cor: '#1d4ed8', ordem: 3, divida: false, cats: [] },
+  { nome: 'Viver o agora', pct: 10, cor: '#db2777', ordem: 4, divida: false, cats: ['Lazer', 'Compras'] },
+  { nome: 'Livre', pct: 10, cor: '#64748b', ordem: 5, divida: false, cats: ['Outros'] }
+];
+async function garantirPotes() {
+  let potes = await db.list('potes');
+  if (!potes.length) {
+    potes = await db.insert('potes', POTES_PADRAO.map(({ nome, pct, cor, ordem, divida }) => ({ nome, pct, cor, ordem, divida })));
+    const porNome = new Map(potes.map(p => [p.nome, p.id]));
+    for (const def of POTES_PADRAO) {
+      for (const nome of def.cats) {
+        const c = st.cats.find(x => x.tipo === 'saida' && x.nome === nome && !x.pote_id);
+        if (c) await db.update('categorias', c.id, { pote_id: porNome.get(def.nome) });
+      }
+    }
+    st.cats = (await db.list('categorias')).sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
+  }
+  return potes.sort((a, b) => a.ordem - b.ordem || a.nome.localeCompare(b.nome, 'pt-BR'));
+}
+function usoPotes(vista, cartaoMes, neste, pagouAntes) {
+  const usado = Object.fromEntries(st.potes.map(p => [p.id, 0]));
+  let sem = 0;
+  const porItem = (l, sinal) => {
+    if (l.antecipado) return;
+    const valor = sinal * Number(l.valor);
+    const c = cat(l.categoria_id);
+    if (c && c.pote_id && usado[c.pote_id] != null) usado[c.pote_id] += valor;
+    else sem += valor;
+  };
+  for (const l of vista) porItem(l, 1);
+  for (const l of cartaoMes) porItem(l, l.estorno ? -1 : 1);
+  const divida = st.potes.find(p => p.divida);
+  const extraDivida = u.soma(neste, p => p.valor) + u.soma(pagouAntes);
+  if (divida) usado[divida.id] += extraDivida;
+  else sem += extraDivida;
+  for (const id of Object.keys(usado)) usado[id] = Math.round(usado[id] * 100) / 100;
+  return { usado, sem: Math.round(sem * 100) / 100 };
 }
 
 // ------------------------------------------------------------------ casca
@@ -282,9 +327,22 @@ async function telaResumo() {
     v: Math.round((u.soma(futuras.filter(l => l.fatura_mes === m)) + u.soma(doParcelamento.filter(p => p.mes === m), p => p.valor)) * 100) / 100
   })).filter(x => x.v > 0);
 
+  const partes = st.potes.length ? (() => {
+    const { usado, sem } = usoPotes(vista, cartaoMes, neste, pagouAntes);
+    return st.potes.map(p => {
+      const meta = Math.round(totEnt * Number(p.pct) / 100 * 100) / 100;
+      const gasto = Math.max(0, usado[p.id] || 0);
+      const passou = totEnt > 0 && gasto > meta + 0.009;
+      const pctUso = meta > 0 ? Math.min(100, gasto / meta * 100) : (gasto > 0 ? 100 : 0);
+      return { p, meta, gasto, passou, pctUso, acima: Math.round((gasto - meta) * 100) / 100 };
+    }).concat(sem > 0.009 ? [{ sem }] : []);
+  })() : [];
+  const passou = partes.filter(x => x.passou);
+
   casca('Resumo', `
     ${pendentes.length ? `<div class="aviso info"><span><b>${pendentes.length}</b> lançamento(s) fixo(s) ainda não lançado(s) neste mês.</span>
       <button class="botao pq" id="b-fixos">Lançar</button></div>` : ''}
+    ${passou.map(x => `<div class="aviso"><b>${esc(x.p.nome)}</b> passou do objetivo. A meta era ${dinheiro(x.meta)} e já foi ${dinheiro(x.gasto)}.</div>`).join('')}
     <div class="kpis">
       <div class="kpi"><div class="rot">Entradas</div><div class="val pos">${dinheiro(totEnt)}</div></div>
       <div class="kpi"><div class="rot">Saídas</div><div class="val neg">${dinheiro(totSai)}</div></div>
@@ -334,6 +392,21 @@ async function telaResumo() {
           </div>`).join('') : '<div class="vazio">Nenhum gasto neste mês.</div>'}
         ${cats.length ? '<div class="dica">Compras no cartão contam no mês em que a fatura vence.</div>' : ''}
       </div>
+    </div>
+    <div class="card">
+      <h2>Partes da renda</h2>
+      ${!st.potes.length ? '<div class="vazio">As partes ainda não estão no banco.</div>' : !totEnt ? '<div class="dica">Lance as entradas do mês para ver a meta de cada parte.</div>' : ''}
+      ${partes.filter(x => x.p).map(x => `
+        <div style="margin-bottom:14px">
+          <div style="display:flex;justify-content:space-between;gap:8px">
+            <span><span class="bolinha" style="background:${x.p.cor};display:inline-block;width:8px;height:8px;border-radius:99px;margin-right:6px"></span>${esc(x.p.nome)} · ${x.p.pct}%</span>
+            <b style="font-variant-numeric:tabular-nums">${dinheiro(x.gasto)}</b>
+          </div>
+          <div class="sub" style="color:var(--suave);font-size:.8rem">meta ${dinheiro(x.meta)}${x.passou ? ` · passou ${dinheiro(x.acima)}` : ''}</div>
+          <div class="barra"><div style="width:${Math.max(x.gasto ? 2 : 0, x.pctUso)}%;background:${x.passou ? '#dc2626' : x.p.cor}"></div></div>
+        </div>`).join('')}
+      ${partes.some(x => x.sem) ? `<div class="dica">Tem gasto sem parte: ${dinheiro(partes.find(x => x.sem).sem)}. Em Ajustes, escolha a parte de cada categoria.</div>` : ''}
+      ${st.potes.length ? '<div class="dica">A meta é a porcentagem das entradas. Parcelas da fatura entram em Parcelas e dívidas.</div>' : ''}
     </div>`);
 
   $$('[data-ir]').forEach(el => el.onclick = () => irPara(el.dataset.ir));
@@ -724,6 +797,22 @@ function telaAjustes() {
       </div>
       <div>
         <div class="card">
+          <div class="sec-tit"><h2>Partes da renda</h2></div>
+          <div class="dica" style="margin:-4px 0 8px">Cada parte é uma porcentagem das entradas. O Resumo avisa quando o gasto passa.</div>
+          ${st.potes.length ? st.potes.map(p => `
+            <div class="linha" data-pote="${p.id}" style="align-items:center">
+              <span class="bolinha" style="background:${p.cor}"></span>
+              <input data-nome value="${esc(p.nome)}" style="flex:1;min-width:0">
+              <input data-pct inputmode="numeric" value="${p.pct}" style="width:64px;text-align:right">
+              <span>%</span>
+            </div>`).join('') + `<div class="dica" id="soma-pct"></div><button type="button" class="botao pq" id="b-potes">Salvar partes</button>
+            <div class="dica" style="margin:12px 0 6px">Onde entra cada gasto</div>
+            ${catsS.map(c => `<label class="campo"><span>${esc(c.nome)}</span><select data-pote-cat="${c.id}">
+              <option value="">Sem parte</option>
+              ${st.potes.map(p => `<option value="${p.id}" ${c.pote_id === p.id ? 'selected' : ''}>${esc(p.nome)}</option>`).join('')}
+            </select></label>`).join('')}` : '<div class="vazio">As partes ainda não estão no banco.</div>'}
+        </div>
+        <div class="card">
           <div class="sec-tit"><h2>Categorias</h2><button class="botao pq sec" id="n-cat">+ Nova</button></div>
           <div class="dica" style="margin:0 0 6px">Saídas</div><div class="chips">${catsS.map(linhaCat).join('')}</div>
           <div class="dica" style="margin:14px 0 6px">Entradas</div><div class="chips">${catsE.map(linhaCat).join('')}</div>
@@ -745,6 +834,37 @@ function telaAjustes() {
   $$('[data-cartao]').forEach(el => el.onclick = () => modalCartao(cartao(el.dataset.cartao)));
   $('#n-cat').onclick = () => modalCategoria();
   $$('[data-cat]').forEach(el => el.onclick = () => modalCategoria(cat(el.dataset.cat)));
+  const somaPct = () => {
+    const el = $('#soma-pct');
+    if (!el) return;
+    const soma = $$('[data-pote]').reduce((s, linha) => s + (Number($('[data-pct]', linha).value) || 0), 0);
+    el.textContent = soma === 100 ? 'Soma 100%.' : `Soma ${soma}%. O ideal é fechar 100%.`;
+  };
+  $$('[data-pct]').forEach(el => el.oninput = somaPct);
+  somaPct();
+  const bp = $('#b-potes');
+  if (bp) bp.onclick = async () => {
+    const linhas = $$('[data-pote]');
+    for (const linha of linhas) {
+      const pct = Number(String($('[data-pct]', linha).value).replace(',', '.'));
+      const nome = $('[data-nome]', linha).value.trim();
+      if (!nome || !(pct >= 0 && pct <= 100)) return toast('Cada parte precisa de nome e uma porcentagem de 0 a 100');
+    }
+    await tentar(async () => {
+      for (const linha of linhas) {
+        const pct = Number(String($('[data-pct]', linha).value).replace(',', '.'));
+        await db.update('potes', linha.dataset.pote, { nome: $('[data-nome]', linha).value.trim(), pct });
+      }
+    });
+    await carregarBase();
+    toast('Partes salvas');
+    render();
+  };
+  $$('[data-pote-cat]').forEach(el => el.onchange = async () => {
+    await tentar(() => db.update('categorias', el.dataset.poteCat, { pote_id: el.value || null }));
+    await carregarBase();
+    toast('Categoria atualizada');
+  });
   $('#n-fixo').onclick = () => modalFixo();
   $$('[data-rec]').forEach(el => el.onclick = () => modalFixo(st.recorrentes.find(r => r.id === el.dataset.rec)));
   $('#b-csv').onclick = exportarCSV;
@@ -801,6 +921,10 @@ function modalCategoria(c) {
     <form id="mf">
       ${c ? '' : `<div class="seg"><button type="button" data-t="saida" class="saida on">Saída</button><button type="button" data-t="entrada" class="entrada">Entrada</button></div>`}
       <label class="campo"><span>Nome</span><input type="text" name="nome" value="${esc(c?.nome || '')}" required></label>
+      ${o.tipo === 'saida' && st.potes.length ? `<label class="campo"><span>Parte da renda</span><select name="pote_id">
+        <option value="">Sem parte</option>
+        ${st.potes.map(p => `<option value="${p.id}" ${c?.pote_id === p.id ? 'selected' : ''}>${esc(p.nome)}</option>`).join('')}
+      </select></label>` : ''}
       <div class="campo"><span class="dica" style="display:block;margin:0 0 6px">Cor</span>${seletorCor(o.cor)}</div>
       <div class="acoes" style="margin-top:16px">${c ? '<button type="button" class="botao perigo" id="m-del">Remover</button>' : ''}<button class="botao">Salvar</button></div>
     </form>`, (m, fechar) => {
@@ -810,7 +934,9 @@ function modalCategoria(c) {
       e.preventDefault();
       const nome = new FormData(e.target).get('nome').trim();
       if (!nome) return;
-      await tentar(() => c ? db.update('categorias', c.id, { nome, cor: o.cor }) : db.insert('categorias', [{ nome, cor: o.cor, tipo: o.tipo, ativo: true }]));
+      const pote_id = o.tipo === 'saida' && e.target.pote_id ? (e.target.pote_id.value || null) : null;
+      const dados = { nome, cor: o.cor, ...(o.tipo === 'saida' ? { pote_id } : {}) };
+      await tentar(() => c ? db.update('categorias', c.id, dados) : db.insert('categorias', [{ ...dados, tipo: o.tipo, ativo: true }]));
       fechar(); await carregarBase(); render(); toast('Categoria salva');
     };
     const del = $('#m-del', m);

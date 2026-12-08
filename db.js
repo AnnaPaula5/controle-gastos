@@ -83,7 +83,7 @@ function criaSupabase() {
   };
   const numeros = rows => rows.map(r => {
     const o = { ...r };
-    for (const k of ['valor', 'valor_banco', 'valor_pago', 'parcelado_resto']) if (o[k] != null) o[k] = Number(o[k]);
+    for (const k of ['valor', 'valor_banco', 'valor_pago', 'parcelado_resto', 'pct']) if (o[k] != null) o[k] = Number(o[k]);
     if (Array.isArray(o.parcelado_valores)) o.parcelado_valores = o.parcelado_valores.map(v => Number(v));
     return o;
   });
